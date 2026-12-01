@@ -1,5 +1,7 @@
 @echo off
-rem RS - reads a folder of scanned ballots and writes the two result reports (PDF) into this folder.
+rem RS - reads a folder of scanned ballots (Ballot_No_0001.jpg, Ballot_No_0002.jpeg ...) and writes the five
+rem result reports (PDF) into this folder: Result Summary, Ballot-wise Vote Tally, Panel Votes, Null Votes,
+rem Invalid Votes Check (ballots with invalid votes + the scanner compared with the ballot entry system).
 setlocal
 cd /d "%~dp0"
 title ICB ballot folder scan (RS)

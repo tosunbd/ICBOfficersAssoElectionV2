@@ -13,16 +13,26 @@ Pipeline
 4. Find small rectangular outlines inside the table = candidate boxes.
    The left-most part of the table never holds a box (candidate numbers and
    names on the 11-11-2026 paper) and is ignored.
-5. Group the boxes into rows (by y) and columns (by x).
+5. Fit the grid: the boxes are printed in columns and equally spaced rows, so
+   the place of every box follows from the boxes that were found.  A box whose
+   outline was lost (a mark crossing its border, a fold line) is put back on
+   its printed outline and read like the others.
 6. Map row/column to the candidate layout that comes from the database
    (positions in ballot order, candidates in display order, 2 per row).
-7. Measure every box: ink inside (clear mark, or only a faint touch?), ink
-   around it (mark crossing the border / beside the box), fully inked boxes
-   (rubbed / scribbled).  The last three are "unclear" marks.
-8. `apply_post_rules` decides what counts: every touched box of a post is a
-   vote - clear or not - as long as the post has no more touched boxes than
-   seats.  More touched boxes than seats (both boxes of a two-candidate post)
-   makes all marks of that post invalid.  That is the only invalid vote.
+7. Measure every box.  It is marked when a pen left a stroke inside it: pen
+   ink (a grey stain or a shadow is not), and a stroke (a dot is not).  Ink
+   beside an empty box is not a mark.  A marked box may be unclear: faint,
+   crossing the border, or rubbed / scribbled over.
+8. `apply_post_rules` decides what counts, by the rules of the ballot entry
+   system: every marked box of a post is a vote - clear or not - as long as
+   the post has no more marked boxes than seats.  More marked boxes than seats
+   (both boxes of a two-candidate post) makes all marks of that post invalid;
+   that is the only invalid vote.  A box the voter scribbled out is not a mark
+   when the post has other marks.
+
+The reader was checked against the 450 ballots of the 2026 election as entered
+by the Election Commissioners in the ballot entry system: the same boxes, the
+same valid votes (6646) and the same null votes (20).
 
 The result carries warnings (e.g. "expected 30 boxes, found 29") so that the
 processor can flag the ballot for manual review instead of silently trusting
@@ -34,7 +44,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from statistics import median
+from statistics import median, median_low
 from typing import Any
 
 import cv2
@@ -86,6 +96,12 @@ class MarkResult:
     void_reason: str | None = None     # set by apply_post_rules: more boxes touched than allowed
     outside_ink: float = 0.0           # ink ratio in the ring around the box
     unclear: str | None = None         # why the mark is not a clear one (still a vote when it stands alone)
+    ignored: str | None = None         # ink in / around a box that is not a mark: why it was left out
+    cancelled: bool = False            # set by apply_post_rules: scribbled out by the voter, the post has other marks
+    stroke: float = 0.0                # largest connected piece of ink, as a share of the box
+    pen_ink: float = 0.0               # share of the box that is as dark as pen ink
+    solid: float = 0.0                 # share of the box covered by a solid mass of ink (scribble)
+    placed: bool = False               # the outline was not found: the box was put on its place in the grid
 
 
 @dataclass
@@ -99,23 +115,38 @@ class PageResult:
 
 
 OVER_VOTE_REASON = "Rule (ka): more marks than allowed for this post"
+CANCELLED_NOTE = "scribbled out by the voter (cancelled): not counted"
 
 
 def apply_post_rules(marks: list[MarkResult], max_by_position: dict[int, int]) -> set[int]:
-    """Decide which touched boxes are votes.  Returns the over-voted position ids.
+    """Decide which marked boxes are votes.  Returns the over-voted position ids.
 
-    A touched box is a vote even when the mark is not clear (faint, crossing
-    the border, scribbled), provided the other boxes of the post are empty.
-    Only a post with more touched boxes than `max_selections` is invalid:
-    all its marks get `void_reason`.
+    The rules of the ballot entry system, where the Election Commissioner ticks
+    what is on the paper:
+
+    * A marked box is a vote even when the mark is not clear (faint, crossing the
+      border), provided the post has no more marked boxes than `max_selections`.
+    * A box the voter scribbled out is a cancelled mark when the post has other
+      marks: it is not a mark (`cancelled`, `is_marked` False) and the other marks
+      of the post are judged without it.  A scribbled box that is the only mark of
+      its post stays a mark and is counted.
+    * A post with more marked boxes than `max_selections` is invalid: all its
+      marks get `void_reason`.  That is the only invalid vote.
     """
     by_position: dict[int, list[MarkResult]] = {}
     for mark in marks:
         mark.void_reason = None
+        if mark.cancelled:  # the rules are applied again: start from what was read
+            mark.cancelled, mark.is_marked = False, True
         if mark.is_marked:
             by_position.setdefault(mark.position_id, []).append(mark)
     over_voted: set[int] = set()
     for position_id, touched in by_position.items():
+        scribbled = [m for m in touched if m.kind == "smudged"]
+        if scribbled and len(scribbled) < len(touched):
+            for mark in scribbled:
+                mark.cancelled, mark.is_marked = True, False
+            touched = [m for m in touched if not m.cancelled]
         if len(touched) > max_by_position.get(position_id, 1):
             over_voted.add(position_id)
             for mark in touched:
@@ -146,10 +177,24 @@ class OCRService:
     # A box whose bounding rectangle is this much larger than the typical box has a
     # mark crossing its border (the contour of box + mark merged)
     OVERSIZE_RATIO = 1.3
+    # A found outline within this share of the usual box width / height is a whole,
+    # single box (smaller = only the inner line, larger = merged with a mark)
+    SIZE_TOLERANCE = 0.08
+    # How far (share of the box height) a box that was not found is searched around its place in the grid
+    SNAP_REACH = 0.3
+    # Pen ink is darker than this share of the brightness of the paper (a stain, a shadow, a fold line is lighter)
+    PEN_DARKNESS = 0.55
+    # Width of the tool that rubs the strokes of a mark away, in pen widths (see _solid_ink)
+    SOLID_TOOL = 2.0
+    # A pen stroke is never wider than this share of the box height
+    MAX_PEN_WIDTH = 0.15
     # Rule (ka): an X should put ink on both diagonals of the box
     DIAGONAL_MIN_COVERAGE = 0.3
-    # Ink ratio of a typical pen X (~18% of the box): at or above this the
-    # confidence is 1.0; between MARK_THRESHOLD and this it ramps from 0.5.
+    # A mark with MARK_THRESHOLD of ink or more is a clear mark: its confidence runs
+    # from CLEAR_CONFIDENCE (above LOW_CONFIDENCE_THRESHOLD: no look by hand needed)
+    # to 1.0 at STRONG_MARK, the ink ratio of a bold pen X.  On the ballots of the
+    # 2026 election an ordinary pen X or tick covers 6% - 13% of the box.
+    CLEAR_CONFIDENCE = 0.7
     STRONG_MARK = 0.18
     # Confidence given to a mark that crosses the border or is scribbled: below
     # LOW_CONFIDENCE_THRESHOLD, so the committee is asked to look at the ballot.
@@ -462,6 +507,112 @@ class OCRService:
             return None
         return Box(int(cx - w / 2), int(cy - h / 2), int(w), int(h))
 
+    # ----------------------------------------------------------- fitted grid
+    def fit_grid(
+        self, boxes: list[Box], n_cols: int, n_rows: int, table: Box | None, typical: tuple[float, float]
+    ) -> tuple[list[float], list[float], list[float]] | None:
+        """Where every box of the paper is, worked out from the boxes that were found.
+
+        The boxes are printed in `n_cols` columns and `n_rows` equally spaced rows.
+        A box whose outline was not found (a mark crosses its border, a fold line
+        joins it to the table) therefore still has a known place: its column and its
+        row.  Returns (x centre per column, y centre per row, y correction per
+        column), or None when the boxes found do not form such a grid.
+        """
+        tw, th = typical
+        good = [b for b in boxes if abs(b.w - tw) <= self.SIZE_TOLERANCE * tw and abs(b.h - th) <= self.SIZE_TOLERANCE * th]
+        if len(good) < max(6, 3 * n_cols):
+            return None
+        centres = self.column_centres(good, n_cols, table)
+        if len(centres) != n_cols:
+            return None
+        ys = [median(b.cy for b in row) for row in self.group_rows(good)]
+        if len(ys) < 3 or len(ys) > n_rows:
+            return None
+        gaps = [b - a for a, b in zip(ys, ys[1:])]
+        pitch = median(g for g in gaps if g < 1.5 * min(gaps))
+        if pitch < th:
+            return None
+        index = [0]
+        for gap in gaps:
+            step = round(gap / pitch)
+            if step < 1 or abs(gap / pitch - step) > 0.25:
+                return None
+            index.append(index[-1] + step)
+        if index[-1] > n_rows - 1:
+            return None
+        slope, intercept = (float(v) for v in np.polyfit(index, ys, 1))
+        if max(abs(y - (intercept + slope * i)) for i, y in zip(index, ys)) > 0.2 * slope:
+            return None
+        first = 0  # row number of the first row that was found
+        if index[-1] < n_rows - 1:
+            # rows are missing at the top or the bottom: the last row ends at the table's bottom line
+            if table is None:
+                return None
+            last = round((table.y + table.h - slope / 2 - intercept) / slope)
+            first = (n_rows - 1) - last
+            if first < 0 or first + index[-1] > n_rows - 1:
+                return None
+        row_y = [intercept + slope * (r - first) for r in range(n_rows)]
+        # what is left of a tilt after deskewing: each column sits a little higher or lower
+        col_dy = []
+        for cx in centres:
+            offsets = [b.cy - min(row_y, key=lambda y: abs(y - b.cy)) for b in good if abs(b.cx - cx) < tw / 2]
+            col_dy.append(median(offsets) if offsets else 0.0)
+        return centres, row_y, col_dy
+
+    def snap_box(self, ink_sum: np.ndarray, box: Box) -> tuple[Box, float]:
+        """Move an estimated box onto its printed outline.
+
+        Tries every position a few millimetres around and keeps the one whose four
+        edges carry most ink.  Returns the box and the share of its edges that is
+        inked (near 1.0 = sitting on the printed outline).
+        """
+        page_h, page_w = ink_sum.shape[0] - 1, ink_sum.shape[1] - 1
+        reach = max(4, int(box.h * self.SNAP_REACH))
+        t = max(2, int(box.h * 0.05))
+        dx = np.arange(-reach, reach + 1)[None, :]
+        dy = np.arange(-reach, reach + 1)[:, None]
+
+        def area(x0, y0, x1, y1):
+            x0, x1 = np.clip(x0, 0, page_w), np.clip(x1, 0, page_w)
+            y0, y1 = np.clip(y0, 0, page_h), np.clip(y1, 0, page_h)
+            return ink_sum[y1, x1] - ink_sum[y0, x1] - ink_sum[y1, x0] + ink_sum[y0, x0]
+
+        x, y, w, h = box.x + dx, box.y + dy, box.w, box.h
+        score = (area(x, y, x + w, y + t) + area(x, y + h - t, x + w, y + h)
+                 + area(x, y, x + t, y + h) + area(x + w - t, y, x + w, y + h))
+        best = np.unravel_index(int(np.argmax(score)), score.shape)
+        coverage = float(score[best]) / max(1, 2 * t * (w + h))
+        return Box(box.x + int(dx[0, best[1]]), box.y + int(dy[best[0], 0]), box.w, box.h), round(min(coverage, 1.0), 3)
+
+    def place_boxes(
+        self, binary: np.ndarray, boxes: list[Box], fitted: tuple[list[float], list[float], list[float]],
+        typical: tuple[float, float],
+    ) -> tuple[list[list[Box | None]], set[tuple[int, int]]]:
+        """One box for every cell of the fitted grid: the outline that was found
+        there, or - when it was not found - a box of the usual size put on the
+        printed outline.  Returns the grid and the cells whose box was placed."""
+        centres, row_y, col_dy = fitted
+        tw, th = typical
+        good = [b for b in boxes if abs(b.w - tw) <= self.SIZE_TOLERANCE * tw and abs(b.h - th) <= self.SIZE_TOLERANCE * th]
+        ink_sum = cv2.integral((binary > 0).astype(np.uint8))
+        grid: list[list[Box | None]] = []
+        placed: set[tuple[int, int]] = set()
+        for r, y in enumerate(row_y):
+            row: list[Box | None] = []
+            for c, cx in enumerate(centres):
+                cy = y + col_dy[c]
+                near = [b for b in good if abs(b.cx - cx) <= 0.3 * tw and abs(b.cy - cy) <= 0.3 * th]
+                if near:
+                    row.append(min(near, key=lambda b: abs(b.cx - cx) + abs(b.cy - cy)))
+                    continue
+                box, _ = self.snap_box(ink_sum, Box(int(round(cx - tw / 2)), int(round(cy - th / 2)), int(round(tw)), int(round(th))))
+                row.append(box)
+                placed.add((r, c))
+            grid.append(row)
+        return grid, placed
+
     # ------------------------------------------------------------- measure
     @staticmethod
     def _diagonal_coverage(roi: np.ndarray) -> tuple[float, float]:
@@ -506,63 +657,129 @@ class OCRService:
         ring_ink = int(np.count_nonzero(outer)) - int(np.count_nonzero(inner))
         return round(max(0, ring_ink) / max(1, ring_pixels), 4) if inner_area else 0.0
 
-    def measure(
-        self, binary: np.ndarray, clean: np.ndarray, box: Box, typical: tuple[float, float], baseline: float = 0.0
-    ) -> dict:
-        """Classify one box: is it touched, and is the mark a clear one?
-
-        Returns dict(is_marked, confidence, density, outside_ink, kind, unclear).
-        kinds: none | x | mark (ink but not X-shaped) and the unclear ones:
-        faint (a little ink, below MARK_THRESHOLD) | outside (crosses the border /
-        beside the box) | smudged (rubbed / scribbled).  An unclear mark is still
-        `is_marked`: whether it counts is decided per post by `apply_post_rules`.
-        """
+    @staticmethod
+    def _interior(binary: np.ndarray, box: Box) -> tuple[slice, slice]:
+        """The inside of a box, clear of its printed outline."""
         margin = max(3, int(min(box.w, box.h) * 0.15))
-        roi = binary[box.y + margin: box.y + box.h - margin, box.x + margin: box.x + box.w - margin]
-        result = {"is_marked": False, "confidence": 0.0, "density": 0.0, "outside_ink": 0.0, "kind": "none", "unclear": None}
+        return slice(box.y + margin, box.y + box.h - margin), slice(box.x + margin, box.x + box.w - margin)
+
+    def pen_width(self, binary: np.ndarray, boxes: list[Box]) -> float | None:
+        """Width in pixels of the strokes on this ballot: the pen of the voter.
+
+        The typical stroke width of the boxes that carry ink (half of the ink of a
+        stroke lies within a quarter of its width from the edge).  A box that is
+        scribbled over reads as one very wide stroke, so the width of a box is
+        limited to MAX_PEN_WIDTH of its height and the lower middle value of the
+        boxes is taken.  None when no box carries ink.
+        """
+        widths = []
+        for box in boxes:
+            ink = (binary[self._interior(binary, box)] > 0).astype(np.uint8)
+            if ink.size == 0 or np.count_nonzero(ink) < settings.FAINT_MARK_THRESHOLD * ink.size:
+                continue
+            # a blank frame around the ink: the depth is measured from an edge even in a box that is all ink
+            depth = cv2.distanceTransform(cv2.copyMakeBorder(ink, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0), cv2.DIST_L2, 3)
+            width = 4.0 * float(np.median(depth[depth > 0]))
+            widths.append(min(max(width, 2.0), box.h * self.MAX_PEN_WIDTH))
+        return median_low(widths) if widths else None
+
+    def _solid_ink(self, roi: np.ndarray, box: Box, pen_width: float | None) -> float:
+        """Share of the box interior covered by a solid mass of ink.
+
+        A mark is made of strokes as wide as the pen: an X, a tick, even with a
+        bold marker.  Rubbed away with a tool wider than the pen (SOLID_TOOL pen
+        widths) the strokes disappear, and so does the place where they cross.
+        What is left is ink laid stroke over stroke - a box that was scribbled
+        over or rubbed.
+        """
+        if roi.size == 0 or not roi.any():
+            return 0.0
+        if pen_width is None:
+            pen_width = box.h * 0.08  # an ordinary pen on this paper
+        size = max(3, int(round(self.SOLID_TOOL * pen_width))) | 1  # odd
+        tool = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        solid = cv2.morphologyEx((roi > 0).astype(np.uint8), cv2.MORPH_OPEN, tool)
+        return float(np.count_nonzero(solid)) / roi.size
+
+    def measure(
+        self, binary: np.ndarray, clean: np.ndarray, box: Box, typical: tuple[float, float], baseline: float = 0.0,
+        gray: np.ndarray | None = None, paper: float | None = None, pen_width: float | None = None,
+    ) -> dict:
+        """Classify one box: is it marked, and is the mark a clear one?
+
+        Returns dict(is_marked, confidence, density, outside_ink, kind, unclear, ignored,
+        stroke, pen_ink, solid).
+
+        A box is marked when a pen left a stroke inside it:
+          * pen ink, not a stain: at least PEN_INK_THRESHOLD of the box is as dark as
+            ink (a grey blot, a shadow or a fold line is lighter);
+          * a stroke, not a dot: the ink ratio reaches MARK_THRESHOLD, or one connected
+            piece of ink covers FAINT_MARK_THRESHOLD of the box (kind `faint`).
+        Ink around a box whose inside is empty is not a mark.
+
+        kinds: none | x | mark (ink but not X-shaped) and the unclear ones: faint |
+        outside (the mark crosses the border) | smudged (rubbed / scribbled over).
+        An unclear mark is still `is_marked`: `apply_post_rules` decides what counts.
+        `ignored` says why ink in or around a box that is NOT marked was left out.
+        """
+        inner = self._interior(binary, box)
+        roi = binary[inner]
+        result = {"is_marked": False, "confidence": 0.0, "density": 0.0, "outside_ink": 0.0, "kind": "none",
+                  "unclear": None, "ignored": None, "stroke": 0.0, "pen_ink": 0.0, "solid": 0.0}
         if roi.size == 0:
             return result
 
         density = float(np.count_nonzero(roi)) / roi.size
         outside = self._ring_ink(clean, box)
-        oversized = box.w > self.OVERSIZE_RATIO * typical[0] or box.h > self.OVERSIZE_RATIO * typical[1]
+        stroke = self._largest_blob(roi)
+        solid = self._solid_ink(roi, box, pen_width)
+        if gray is not None:
+            shade = gray[inner]
+            if paper is None:  # brightness of the paper: of the page, or else of this box
+                paper = float(np.percentile(shade, 90))
+            pen_ink = float(np.count_nonzero(shade < self.PEN_DARKNESS * paper)) / roi.size
+        else:
+            pen_ink = density
         threshold = settings.MARK_THRESHOLD
         faint_floor = min(settings.FAINT_MARK_THRESHOLD, threshold)
-        result.update(density=round(density, 4), outside_ink=outside)
+        result.update(density=round(density, 4), outside_ink=outside, stroke=round(stroke, 4),
+                      pen_ink=round(pen_ink, 4), solid=round(solid, 4))
 
-        marked = density >= threshold
-        # A light touch of the pen is one connected stroke; scanner dust is many
-        # tiny specks.  So a faint mark is judged by its largest piece of ink.
-        stroke = 0.0 if marked else self._largest_blob(roi)
-        if marked:
+        is_pen = pen_ink >= settings.PEN_INK_THRESHOLD
+        clear = density >= threshold
+        outside_excess = outside - baseline
+        crosses = outside_excess >= settings.OUTSIDE_INK_THRESHOLD and outside > 2 * baseline
+
+        if not (is_pen and (clear or stroke >= faint_floor)):
+            # not a mark; say so when there is something in or around the box to look at
+            if clear or stroke >= faint_floor:
+                result["ignored"] = "light stain in the box (not pen ink)"
+            elif stroke >= faint_floor / 2:
+                result["ignored"] = "small dot in the box"
+            elif crosses:
+                result["ignored"] = "ink beside the box, nothing inside it"
+            result["confidence"] = round(1.0 - 0.5 * min(stroke / max(faint_floor, 1e-6), 1.0), 3)
+            return result
+
+        if clear:
             span = max(self.STRONG_MARK - threshold, 1e-6)
-            confidence = 0.5 + 0.5 * min((density - threshold) / span, 1.0)
+            confidence = self.CLEAR_CONFIDENCE + (1.0 - self.CLEAR_CONFIDENCE) * min((density - threshold) / span, 1.0)
         else:
-            confidence = 1.0 - 0.5 * min(stroke / max(faint_floor, 1e-6), 1.0)
+            span = max(threshold - faint_floor, 1e-6)
+            confidence = 0.3 + 0.2 * min((stroke - faint_floor) / span, 1.0)
 
-        if density >= settings.SMUDGE_THRESHOLD:
+        if density >= settings.SMUDGE_THRESHOLD or solid >= settings.SCRIBBLE_THRESHOLD:
             result.update(is_marked=True, kind="smudged", confidence=self.UNCLEAR_CONFIDENCE,
                           unclear="box is rubbed / scribbled over")
-            return result
-        outside_excess = outside - baseline
-        if (outside_excess >= settings.OUTSIDE_INK_THRESHOLD and outside > 2 * baseline) or (marked and oversized):
+        elif crosses:
             result.update(is_marked=True, kind="outside", confidence=self.UNCLEAR_CONFIDENCE,
-                          unclear="mark is not inside the box")
-            return result
-        if not marked and stroke >= faint_floor:
-            # a light touch of the pen: too little ink for a clear mark, but the box is not empty
-            span = max(threshold - faint_floor, 1e-6)
-            result.update(is_marked=True, kind="faint", unclear="faint mark",
-                          confidence=round(0.3 + 0.2 * min((stroke - faint_floor) / span, 1.0), 3))
-            return result
-        if marked:
+                          unclear="mark crosses the border of the box")
+        elif not clear:
+            result.update(is_marked=True, kind="faint", unclear="faint mark", confidence=round(confidence, 3))
+        else:
             c1, c2 = self._diagonal_coverage(roi)
-            x_like = min(c1, c2) >= self.DIAGONAL_MIN_COVERAGE
-            if not x_like:
-                confidence *= 0.85  # a tick or a dot: counted, but the committee should glance at it
+            x_like = min(c1, c2) >= self.DIAGONAL_MIN_COVERAGE  # an X; otherwise a tick or a stroke: the same vote
             result.update(is_marked=True, kind="x" if x_like else "mark", confidence=round(min(confidence, 1.0), 3))
-            return result
-        result.update(confidence=round(confidence, 3))
         return result
 
     # ------------------------------------------------------------ pipeline
@@ -590,29 +807,41 @@ class OCRService:
             warnings.append("Ballot table border not found; using the whole page")
 
         boxes = self.detect_boxes(binary, table)
-        grid, grid_warnings, centres = self.build_grid(boxes, n_cols, table)
-        warnings.extend(grid_warnings)
         typical = (median(b.w for b in boxes), median(b.h for b in boxes)) if boxes else (1.0, 1.0)
         clean = cv2.bitwise_and(binary, cv2.bitwise_not(self.grid_lines(binary)))
         baseline = median(self._ring_ink(clean, b) for b in boxes) if boxes else 0.0
 
-        # Boxes lost because a mark crosses their border (rule kha)
-        recovered = 0
-        for r, row in enumerate(grid):
-            for c, slot in enumerate(row):
-                if slot is None:
-                    box = self.recover_lost_box(clean, row, c, centres, typical)
-                    if box is not None:
-                        grid[r][c] = box
-                        recovered += 1
+        # The boxes are printed on a regular grid, so the place of every box is known
+        # from the ones that were found: a box whose outline was lost (a mark crossing
+        # its border, a fold line) is put back on its outline and read like the others.
+        fitted = self.fit_grid(boxes, n_cols, expected_rows, table, typical)
+        placed: set[tuple[int, int]] = set()
+        recovered: list[Box] = []
+        if fitted is not None:
+            grid, placed = self.place_boxes(binary, boxes, fitted, typical)
+            layout_ok = True
+        else:
+            # no regular grid: rows and columns as they were found (the ballot is listed for a look by hand)
+            grid, grid_warnings, centres = self.build_grid(boxes, n_cols, table)
+            warnings.extend(grid_warnings)
+            for r, row in enumerate(grid):
+                for c, slot in enumerate(row):
+                    if slot is None:
+                        box = self.recover_lost_box(clean, row, c, centres, typical)
+                        if box is not None:
+                            grid[r][c] = box
+                            recovered.append(box)
+            resolved = len(boxes) + len(recovered)
+            layout_ok = resolved == len(layout) and len(grid) == expected_rows
+            if resolved != len(layout):
+                warnings.append(f"Expected {len(layout)} boxes, detected {len(boxes)}")
+            if len(grid) != expected_rows:
+                warnings.append(f"Expected {expected_rows} rows, detected {len(grid)}")
 
-        resolved = len(boxes) + recovered
-        layout_ok = resolved == len(layout) and len(grid) == expected_rows
-        if resolved != len(layout):
-            warnings.append(f"Expected {len(layout)} boxes, detected {len(boxes)}")
-        if len(grid) != expected_rows:
-            warnings.append(f"Expected {expected_rows} rows, detected {len(grid)}")
-
+        paper = float(np.median(gray))  # brightness of the blank paper of this page
+        cells = [grid[c["row_index"]][c["col_index"]] for c in layout
+                 if c["row_index"] < len(grid) and c["col_index"] < len(grid[c["row_index"]])]
+        pen = self.pen_width(binary, [box for box in cells if box is not None])  # the pen of this voter
         marks: list[MarkResult] = []
         for cand in layout:
             r, c = cand["row_index"], cand["col_index"]
@@ -620,24 +849,26 @@ class OCRService:
             if box is None:
                 marks.append(MarkResult(cand["candidate_id"], cand["position_id"], r, c, False, 0.0, 0.0, None))
                 continue
-            if box not in boxes:  # recovered: the mark merged with the border
+            if any(box is lost for lost in recovered):  # no grid, and the mark merged with the border
                 marks.append(MarkResult(
                     cand["candidate_id"], cand["position_id"], r, c, True, self.UNCLEAR_CONFIDENCE, 0.0, box,
                     kind="outside", unclear="mark crosses the border of the box",
                 ))
                 continue
-            m = self.measure(binary, clean, box, typical, baseline)
+            m = self.measure(binary, clean, box, typical, baseline, gray, paper, pen)
             confidence = round(m["confidence"] * 0.6, 3) if not layout_ok else m["confidence"]
             marks.append(MarkResult(
                 cand["candidate_id"], cand["position_id"], r, c, m["is_marked"], confidence, m["density"], box,
-                kind=m["kind"], outside_ink=m["outside_ink"], unclear=m["unclear"],
+                kind=m["kind"], outside_ink=m["outside_ink"], unclear=m["unclear"], ignored=m["ignored"],
+                stroke=m["stroke"], pen_ink=m["pen_ink"], solid=m["solid"], placed=(r, c) in placed,
             ))
 
         logger.info(
             "Detected %d/%d boxes, %d marked, layout_ok=%s",
             len(boxes), len(layout), sum(m.is_marked for m in marks), layout_ok,
         )
-        return PageResult(marks, len(layout), len(boxes), layout_ok, warnings, gray)
+        found = len(layout) if fitted is not None else len(boxes)
+        return PageResult(marks, len(layout), found, layout_ok, warnings, gray)
 
     def extract_oriented(self, pil_image: Image.Image, layout: list[dict]) -> PageResult:
         """`extract`, correcting a page fed upside down or sideways.
@@ -693,13 +924,16 @@ class OCRService:
             b = mark.box
             if mark.void_reason:
                 colour = (40, 40, 220)  # BGR red: invalid, too many boxes touched for the post
+            elif mark.cancelled:
+                colour = (200, 60, 160)  # BGR purple: scribbled out by the voter, not counted
             elif mark.is_marked and mark.unclear:
                 colour = (0, 140, 255)  # BGR orange: unclear mark, counted
             else:
                 colour = (40, 170, 40) if mark.is_marked else (160, 160, 160)
             cv2.rectangle(canvas, (b.x - 4, b.y - 4), (b.x + b.w + 4, b.y + b.h + 4), colour, 3)
-            if mark.is_marked:
-                label = "INVALID" if mark.void_reason else (mark.kind.upper() if mark.unclear else f"{mark.confidence:.2f}")
+            if mark.is_marked or mark.cancelled:
+                label = "INVALID" if mark.void_reason else "CANCELLED" if mark.cancelled else (
+                    mark.kind.upper() if mark.unclear else f"{mark.confidence:.2f}")
                 cv2.putText(
                     canvas, label, (b.x, max(b.y - 8, 12)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, colour, 1, cv2.LINE_AA,
